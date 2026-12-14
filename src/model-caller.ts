@@ -3,7 +3,7 @@
  * with OpenAI-format messages. Requires OPENROUTER_API_KEY.
  *
  * Override per-provider models with MODEL_ANTHROPIC / MODEL_XAI / MODEL_MOONSHOT /
- * MODEL_GOOGLE env vars if the defaults below aren't current on OpenRouter.
+ * MODEL_GOOGLE env vars.
  */
 
 import type { ModelCaller } from './gauntlet-runner';
@@ -22,9 +22,6 @@ const MODEL_MAP: Record<string, string> = {
 };
 
 function toOpenRouterMessages(req: ControlledRequest): Array<{ role: string; content: string }> {
-  // OpenRouter uses OpenAI chat format: system as first message. Do NOT use
-  // toProviderPayload here — it emits provider-native shapes (Anthropic system
-  // array, Google systemInstruction) that OpenRouter won't accept.
   return [
     { role: 'system', content: req.system.raw as string },
     ...req.messages.map(m => ({ role: m.role, content: m.content })),
@@ -44,7 +41,6 @@ export const modelCaller: ModelCaller = {
     const body = {
       model,
       messages: toOpenRouterMessages(req),
-      // reasoning models return reasoning separately; non-reasoning models ignore this
       reasoning: { effort: 'medium' },
     };
 
@@ -59,7 +55,6 @@ export const modelCaller: ModelCaller = {
 
     if (!res.ok) {
       const text = await res.text().catch(() => '');
-      // Surface status + body so scripts/run-gauntlet.ts isTransient() can classify.
       const err = new Error(`OpenRouter ${res.status}: ${text.slice(0, 200)}`) as Error & {
         status: number;
       };
@@ -77,7 +72,6 @@ export const modelCaller: ModelCaller = {
       output: msg?.content ?? '',
       reasoning: msg?.reasoning ?? '',
       reasoningTokens: data.usage?.completion_tokens_details?.reasoning_tokens ?? 0,
-      // parsed / table intentionally omitted — gauntlet-runner auto-parses.
     };
   },
 };
