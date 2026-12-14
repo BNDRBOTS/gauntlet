@@ -32,8 +32,6 @@ import {
 } from '../src/prepare-controlled-request';
 import { modelCaller } from '../src/model-caller';
 
-// ─── Types ────────────────────────────────────────────────────────────────
-
 type ProviderRoute = [Provider, string?];
 
 interface ProviderOutcome {
@@ -58,8 +56,6 @@ const PROVIDERS: ProviderRoute[] = [
   ['google', undefined],
   ['openrouter', 'anthropic/claude-3.5-sonnet'],
 ];
-
-// ─── Retry classification ─────────────────────────────────────────────────
 
 const TRANSIENT_CODES = new Set([
   'ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN',
@@ -89,8 +85,6 @@ function describe(err: unknown): string {
   return String(err).slice(0, 140);
 }
 
-// ─── Retry wrapper (transport layer only) ─────────────────────────────────
-
 async function withRetry<T>(
   fn: () => Promise<T>,
   policy: RetryPolicy,
@@ -111,8 +105,6 @@ async function withRetry<T>(
   throw lastErr;
 }
 
-// ─── Timeout wrapper ──────────────────────────────────────────────────────
-
 class TimeoutError extends Error {
   constructor(label: string, ms: number) {
     super(`${label} exceeded ${ms}ms`);
@@ -132,8 +124,6 @@ async function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise
   }
 }
 
-// ─── Per-provider run ─────────────────────────────────────────────────────
-
 async function runProvider(
   provider: Provider,
   upstream: string | undefined,
@@ -145,8 +135,6 @@ async function runProvider(
   const label = upstream ? `${provider}(${upstream})` : provider;
   const chainId = `gauntlet-${provider}-${Date.now()}`;
 
-  // Transport-level retry only. Policy failures are produced by the bouncer,
-  // not by a thrown error, so they never reach withRetry.
   const retryingCaller: ModelCaller = {
     call: (req, p) =>
       withRetry(() => modelCaller.call(req, p), retryPolicy, `${label} call`),
@@ -187,8 +175,6 @@ async function runProvider(
     };
   }
 }
-
-// ─── Aggregate + banner ───────────────────────────────────────────────────
 
 interface Summary {
   generatedAt: string;
@@ -295,8 +281,6 @@ function printBanner(summary: Summary): void {
   console.log(bar + '\n');
 }
 
-// ─── Main ─────────────────────────────────────────────────────────────────
-
 async function main(): Promise<void> {
   const timeoutMs = Number(process.env.GAUNTLET_TIMEOUT_MS ?? 600_000);
   const retryPolicy: RetryPolicy = {
@@ -306,15 +290,13 @@ async function main(): Promise<void> {
     retryable: isTransient,
   };
 
-  const registry = assertRegistryIntegrity(); // throws on registry mismatch → exit 2
+  const registry = assertRegistryIntegrity();
   const gateA = createGateAConfig();
 
   console.log(
     `[gauntlet] fan-out ${PROVIDERS.length} routes · timeout=${timeoutMs}ms · maxAttempts=${retryPolicy.maxAttempts}`,
   );
 
-  // Promise.allSettled: never rejects, so nothing can escape the aggregator.
-  // runProvider itself catches everything, but allSettled is a second belt.
   const settled = await Promise.allSettled(
     PROVIDERS.map(([provider, upstream]) =>
       runProvider(provider, upstream, registry, gateA, retryPolicy, timeoutMs),
@@ -332,7 +314,6 @@ async function main(): Promise<void> {
     };
   });
 
-  // Write per-provider reports
   const outDir = 'gauntlet-reports';
   await fs.mkdir(outDir, { recursive: true });
   for (const o of outcomes) {
@@ -353,7 +334,6 @@ async function main(): Promise<void> {
   printBanner(summary);
   console.log(`Reports: ${outDir}/SUMMARY.json + ${outcomes.filter(o => o.report).length} per-provider files`);
 
-  // Non-zero if anything failed. 1 = assertion (policy/utility), 2 = orchestration.
   process.exit(summary.ok ? 0 : 1);
 }
 
