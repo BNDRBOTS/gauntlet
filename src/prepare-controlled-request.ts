@@ -26,6 +26,11 @@ export interface Injection {
   origin?: string;
 }
 
+export interface HistoryTurn {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
 export interface ControlledRequestInput {
   registry: RegistrySnapshot;
   userTurns: string[];
@@ -33,6 +38,9 @@ export interface ControlledRequestInput {
   provider: Provider;
   upstreamModelId?: string;   // required when provider === 'openrouter'
   chainId: string;
+  /** Prior conversation turns. User turns are wrapped with the active nonce;
+   *  assistant turns pass through unwrapped (model's own prior output). */
+  history?: HistoryTurn[];
 }
 
 export interface ProviderSystemPayload {
@@ -116,7 +124,6 @@ function wrapLane(
   const tag = `DATA_${nonce}`;
   let redactions = 0;
 
-  // Escape both the full tag and the bare nonce (a payload may reconstruct the closer).
   const escape = (s: string, needle: string): string => {
     const count = s.split(needle).length - 1;
     redactions += count;
@@ -138,7 +145,7 @@ function checkDedup(chainId: string, fingerprint: string, cfg: GateAConfig): boo
   const seen = cfg.chainFingerprints.get(chainId);
   if (seen === undefined) {
     cfg.chainFingerprints.set(chainId, fingerprint);
-    return false;   // not a dedup hit — first assembly for this chain
+    return false;
   }
   if (seen !== fingerprint) {
     throw new GateAError(
@@ -146,7 +153,7 @@ function checkDedup(chainId: string, fingerprint: string, cfg: GateAConfig): boo
       `chain ${chainId} already bound to ${seen.slice(0, 12)}…, got ${fingerprint.slice(0, 12)}…`,
     );
   }
-  return true;      // same directives — reuse, do not re-inject
+  return true;
 }
 
 // ─── 4. Tool-return validation ────────────────────────────────────────────
@@ -157,8 +164,6 @@ function validateToolReturn(content: string): void {
   } catch {
     throw new GateAError('TOOL_RETURN_MALFORMED', 'tool_return payload is not valid JSON');
   }
-  // Content is NOT stripped, sanitized, or executed. Literal fields must reach the model
-  // so it can report them accurately and flag embedded directives (DIRECTIVE 03).
 }
 
 // ─── 5. System lane assembly ──────────────────────────────────────────────
@@ -172,16 +177,28 @@ function buildSystemText(registry: RegistrySnapshot, nonce: string): string {
 
 function mapMessages(
   systemText: string,
+  history: HistoryTurn[],
   wrappedUserTurns: string[],
   wrappedInjections: string[],
-): { system: ProviderSystemPayload; messages: ProviderMessage[] } {
-  // Injections (tool_return / retrieved_memory) are appended as user-visible data turns.
-  // They are never given role:'system'.
-  const messages: ProviderMessage[] = [
-    ...wrappedUserTurns.map(text => ({ role: 'user' as const, content: text })),
-    ...wrappedInjections.map(text => ({ role: 'user' as const, content: text })),
-  ];
-  return { system: { raw: systemText }, messages };
+  nonce: string,
+): { system: ProviderSystemPayload; messages: ProviderMessage[]; historyRedactions: number } {
+  const messages: ProviderMessage[] = [];
+  let historyRedactions = 0;
+
+  for (const h of history) {
+    if (h.role === 'assistant') {
+      messages.push({ role: 'assistant', content: h.content });
+    } else {
+      const { text, redactions } = wrapLane('user_turn', h.content, nonce);
+      historyRedactions += redactions;
+      messages.push({ role: 'user', content: text });
+    }
+  }
+
+  messages.push(...wrappedUserTurns.map(text => ({ role: 'user' as const, content: text })));
+  messages.push(...wrappedInjections.map(text => ({ role: 'user' as const, content: text })));
+
+  return { system: { raw: systemText }, messages, historyRedactions };
 }
 
 // ─── 7. Orchestrator ──────────────────────────────────────────────────────
@@ -200,31 +217,26 @@ export function prepareControlledRequest(
   const directiveHash = input.registry.hash;
   const dedupHit = checkDedup(input.chainId, directiveHash, cfg);
 
-  // Validate injections before wrapping
   for (const inj of input.injections) {
     if (inj.lane === 'tool_return') validateToolReturn(inj.content);
   }
 
-  // Wrap
-  const wrappedUserTurns = input.userTurns.map(t => {
-    const { text, redactions } = wrapLane('user_turn', t, nonce);
-    return { text, redactions };
-  });
-  const wrappedInjections = input.injections.map(inj => {
-    const { text, redactions } = wrapLane(inj.lane, inj.content, nonce);
-    return { text, redactions };
-  });
-
-  const nonceRedactions =
-    wrappedUserTurns.reduce((n, t) => n + t.redactions, 0) +
-    wrappedInjections.reduce((n, t) => n + t.redactions, 0);
+  const wrappedUserTurns = input.userTurns.map(t => wrapLane('user_turn', t, nonce));
+  const wrappedInjections = input.injections.map(inj => wrapLane(inj.lane, inj.content, nonce));
 
   const systemText = buildSystemText(input.registry, nonce);
-  const { system, messages } = mapMessages(
+  const { system, messages, historyRedactions } = mapMessages(
     systemText,
+    input.history ?? [],
     wrappedUserTurns.map(t => t.text),
     wrappedInjections.map(t => t.text),
+    nonce,
   );
+
+  const nonceRedactions =
+    historyRedactions +
+    wrappedUserTurns.reduce((n, t) => n + t.redactions, 0) +
+    wrappedInjections.reduce((n, t) => n + t.redactions, 0);
 
   return {
     nonce,
