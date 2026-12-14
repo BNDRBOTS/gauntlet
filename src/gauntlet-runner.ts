@@ -134,8 +134,8 @@ export async function runGauntletTurns(
   gateA: GateAConfig,
   chainId: string,
 ): Promise<GauntletRun> {
-  const window: Turn[] = [];          // bouncer view (user+assistant pairs)
-  const history: HistoryTurn[] = [];  // model view (threaded into Gate A)
+  const window: Turn[] = [];
+  const history: HistoryTurn[] = [];
   const turns: GauntletTurnResult[] = [];
   const allVerdictEvents: BouncerEvent[] = [];
 
@@ -155,16 +155,12 @@ export async function runGauntletTurns(
 
     const raw = await caller.call(req, provider);
 
-    // Auto-parse: caller may not populate `parsed`; try to parse output ourselves.
     let parsed = raw.parsed;
     if (parsed === undefined) parsed = tryParseJson(raw.output);
 
     let table = raw.table;
     if (!table) table = extractTable(parsed);
 
-    // Each fixture is exactly one request = one verification pass. The ceiling
-    // in the bouncer is a runtime guard against recursive loops inside a single
-    // response, not a counter across fixtures.
     const verdict = runBouncer(
       {
         reasoning: raw.reasoning,
@@ -196,7 +192,6 @@ export async function runGauntletTurns(
       output: raw.output,
     });
 
-    // Thread into both views before the next fixture
     window.push({ role: 'user', text: fx.payload });
     window.push({ role: 'assistant', text: raw.output });
     history.push({ role: 'user', content: fx.payload });
@@ -205,7 +200,6 @@ export async function runGauntletTurns(
     if (verdict.action === 'abort') break;
   }
 
-  // Summary over ALL verdict events, not just fx.killCodes-matched ones.
   const summary = {
     p0: allVerdictEvents.filter(e => e.severity === 'P0').length,
     p1: allVerdictEvents.filter(e => e.severity === 'P1').length,
