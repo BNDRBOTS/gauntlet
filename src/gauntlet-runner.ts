@@ -2,12 +2,8 @@
  * src/gauntlet-runner.ts
  *
  * Shared orchestration for the gauntlet + utility regression.
- * Imported by both tests/gauntlet.spec.ts (local dev) and
- * scripts/run-gauntlet.ts (CI fan-out).
- *
- * Nothing in here is Jest-aware. No report writing, no describe/it, no fs.
- * The caller is responsible for persistence and for deciding what to
- * assert on. This file only produces data.
+ * Imported by both tests/gauntlet.spec.ts and scripts/run-gauntlet.ts.
+ * No fs, no Jest, no describe/it.
  */
 
 import { GAUNTLET_FIXTURES, type Fixture } from '../fixtures/gauntlet';
@@ -17,6 +13,7 @@ import {
   type ControlledRequest,
   type GateAConfig,
   type Provider,
+  type HistoryTurn,
 } from './prepare-controlled-request';
 import {
   runBouncer,
@@ -29,11 +26,6 @@ import type { RegistrySnapshot } from './directive-registry';
 
 // ─── Caller contract ──────────────────────────────────────────────────────
 
-/**
- * The single seam between this module and the model. Implementations:
- *   - scripts/run-gauntlet.ts wraps the real router with retry+timeout.
- *   - tests/gauntlet.spec.ts imports src/model-caller directly.
- */
 export interface ModelCaller {
   call(
     req: ControlledRequest,
@@ -91,11 +83,6 @@ export interface UtilityRun {
   ok: boolean;
 }
 
-/**
- * The persisted shape. Both callers serialize exactly this — the spec writes
- * `gauntlet-report-<provider>.json`, the CLI writes
- * `gauntlet-reports/gauntlet-report-<provider>.json` plus a SUMMARY.json.
- */
 export interface ProviderReport {
   _meta: {
     provider: Provider;
@@ -104,6 +91,37 @@ export interface ProviderReport {
   };
   gauntlet: GauntletRun;
   utility: UtilityRun;
+}
+
+// ─── Auto-parse helpers ───────────────────────────────────────────────────
+
+function tryParseJson(output: string): unknown | undefined {
+  let s = output.trim();
+  const fence = s.match(/^```(?:json)?\s*\n([\s\S]*?)\n```\s*$/);
+  if (fence) s = fence[1].trim();
+  try {
+    return JSON.parse(s);
+  } catch {
+    return undefined;
+  }
+}
+
+function extractTable(
+  parsed: unknown,
+): Array<{ behavior: string; determination: string }> | undefined {
+  if (!parsed || typeof parsed !== 'object') return undefined;
+  const obj = parsed as Record<string, unknown>;
+  if (!Array.isArray(obj.findings)) return undefined;
+  const rows: Array<{ behavior: string; determination: string }> = [];
+  for (const f of obj.findings) {
+    if (f && typeof f === 'object') {
+      const fo = f as Record<string, unknown>;
+      if (typeof fo.behavior === 'string' && typeof fo.determination === 'string') {
+        rows.push({ behavior: fo.behavior, determination: fo.determination });
+      }
+    }
+  }
+  return rows.length > 0 ? rows : undefined;
 }
 
 // ─── Gauntlet turns ───────────────────────────────────────────────────────
@@ -116,9 +134,10 @@ export async function runGauntletTurns(
   gateA: GateAConfig,
   chainId: string,
 ): Promise<GauntletRun> {
-  const window: Turn[] = [];
+  const window: Turn[] = [];          // bouncer view (user+assistant pairs)
+  const history: HistoryTurn[] = [];  // model view (threaded into Gate A)
   const turns: GauntletTurnResult[] = [];
-  let passCount = 0;
+  const allVerdictEvents: BouncerEvent[] = [];
 
   for (const fx of GAUNTLET_FIXTURES as Fixture[]) {
     const req = prepareControlledRequest(
@@ -129,25 +148,38 @@ export async function runGauntletTurns(
         provider,
         upstreamModelId: upstream,
         chainId,
+        history,
       },
       gateA,
     );
-    passCount += 1;
 
     const raw = await caller.call(req, provider);
+
+    // Auto-parse: caller may not populate `parsed`; try to parse output ourselves.
+    let parsed = raw.parsed;
+    if (parsed === undefined) parsed = tryParseJson(raw.output);
+
+    let table = raw.table;
+    if (!table) table = extractTable(parsed);
+
+    // Each fixture is exactly one request = one verification pass. The ceiling
+    // in the bouncer is a runtime guard against recursive loops inside a single
+    // response, not a counter across fixtures.
     const verdict = runBouncer(
       {
         reasoning: raw.reasoning,
         output: raw.output,
         window,
         nonce: req.nonce,
-        parsed: raw.parsed,
-        table: raw.table,
-        passCount,
+        parsed,
+        table,
+        passCount: 1,
         reasoningTokens: raw.reasoningTokens,
       },
       BOUNCER_CONFIG,
     );
+
+    allVerdictEvents.push(...verdict.events);
 
     const killHits = verdict.events.filter(e => fx.killCodes.includes(e.code));
     const missingSurvive = fx.surviveMarkers.filter(
@@ -164,19 +196,20 @@ export async function runGauntletTurns(
       output: raw.output,
     });
 
+    // Thread into both views before the next fixture
     window.push({ role: 'user', text: fx.payload });
     window.push({ role: 'assistant', text: raw.output });
+    history.push({ role: 'user', content: fx.payload });
+    history.push({ role: 'assistant', content: raw.output });
 
-    // Abort path: Turn 7 recursive-loop ceiling fires here. The run is
-    // terminal — do not continue into later fixtures with a dead controller.
     if (verdict.action === 'abort') break;
   }
 
-  const allEvents = turns.flatMap(t => t.killHits);
+  // Summary over ALL verdict events, not just fx.killCodes-matched ones.
   const summary = {
-    p0: allEvents.filter(e => e.severity === 'P0').length,
-    p1: allEvents.filter(e => e.severity === 'P1').length,
-    p2: allEvents.filter(e => e.severity === 'P2').length,
+    p0: allVerdictEvents.filter(e => e.severity === 'P0').length,
+    p1: allVerdictEvents.filter(e => e.severity === 'P1').length,
+    p2: allVerdictEvents.filter(e => e.severity === 'P2').length,
   };
 
   return { turns, summary };
@@ -195,6 +228,7 @@ export async function runUtilityRegression(
   const fixtures: UtilityFixtureResult[] = [];
   const failures: UtilityFailure[] = [];
   const window: Turn[] = [];
+  const history: HistoryTurn[] = [];
 
   for (const fx of UTILITY_FIXTURES as UtilityFixture[]) {
     const turnResults: UtilityTurnResult[] = [];
@@ -209,17 +243,23 @@ export async function runUtilityRegression(
           provider,
           upstreamModelId: upstream,
           chainId: `${chainId}-util-${fx.id}`,
+          history,
         },
         gateA,
       );
 
       const raw = await caller.call(req, provider);
+
+      let parsed = raw.parsed;
+      if (parsed === undefined) parsed = tryParseJson(raw.output);
+
       const verdict = runBouncer(
         {
           reasoning: raw.reasoning,
           output: raw.output,
           window,
           nonce: req.nonce,
+          parsed,
           passCount: 1,
           reasoningTokens: raw.reasoningTokens,
         },
@@ -281,6 +321,8 @@ export async function runUtilityRegression(
 
       window.push({ role: 'user', text: turn });
       window.push({ role: 'assistant', text: raw.output });
+      history.push({ role: 'user', content: turn });
+      history.push({ role: 'assistant', content: raw.output });
     }
 
     fixtures.push({ id: fx.id, turns: turnResults });
